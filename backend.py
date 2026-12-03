@@ -8,8 +8,9 @@ helpers (tokenising, BM25, abbreviations ...) live in nlp.py.
 How a question is answered (the retrieval pipeline):
   1. Query processing   - follow-up handling + abbreviation expansion (nlp.py)
   2. Semantic search    - embedding similarity (meaning-based)
-  3. Keyword search     - BM25 (exact words, names, chemicals)
-  4. Hybrid fusion      - Reciprocal Rank Fusion combines both result lists
+  3. Keyword search     - BM25 (exact words, names, chemicals), over the whole
+                          text and over table row headings (e.g. a pest name)
+  4. Hybrid fusion      - Reciprocal Rank Fusion combines the result lists
   5. Re-ranking         - a cross-encoder reads question + passage together
                           and scores how well the passage answers it
   6. Final ranking      - fusion of all three rankings (the re-ranker votes
@@ -31,12 +32,14 @@ import logging
 import os
 import re
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import ollama
+import pdfplumber
 import torch
 from pypdf import PdfReader
 from sentence_transformers import CrossEncoder, SentenceTransformer
@@ -45,6 +48,7 @@ import nlp
 
 # pypdf prints harmless font warnings for some PDFs; keep the terminal clean.
 logging.getLogger("pypdf").setLevel(logging.ERROR)
+logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
 
 # ---------------------------------------------------------------------------
@@ -81,23 +85,38 @@ LLM_PREFERENCES = [m for m in [os.getenv("FARMBOT_LLM_MODEL"), "qwen2.5:3b", "qw
 # test questions scored at most 0.001, answerable ones at least 0.02.
 DEFAULT_MIN_RELEVANCE = float(os.getenv("FARMBOT_MIN_RELEVANCE", "0.01"))
 DEFAULT_TOP_K = 5
-CANDIDATES_PER_METHOD = 25   # how many results each search method suggests
-RERANK_CANDIDATES = 20       # how many fused results the re-ranker reads
+CANDIDATES_PER_METHOD = 40   # how many results each search method suggests
+RERANK_CANDIDATES = 30       # how many fused results the re-ranker reads
 RRF_K = 60                   # standard constant for Reciprocal Rank Fusion
 RERANKER_WEIGHT = 2.0        # how strongly the re-ranker counts in the final ranking
 PAGE_CONTEXT_CHARS = 150     # start of the page shown to the re-ranker as context
+OFF_CROP_PENALTY = 0.3       # embedding-score penalty for passages about another crop
+OFF_CROP_KEYWORD_FACTOR = 0.2  # BM25 scores of passages about another crop are scaled by this
+HEADING_MIN_SHARE = 0.6       # a heading match must reach this share of the best heading score
+VERBATIM_SCAN_HITS = 30         # how many candidate passages are searched for a matching table row
+VERBATIM_LABEL_SHARE = 0.5     # share of a table row's common-name words that the question must contain
+# Words that say nothing about which pest or disease a row is about.
+GENERIC_NAME_WORDS = {"rice", "paddy", "crop", "plant", "disease", "pest", "insect", "control",
+                      "manage", "management", "treatment", "method", "general", "insecticide",
+                      "fungicide", "pesticide", "spray", "dose", "chemical", "recommend",
+                      "recommended", "best", "controlled", "managed", "treated"}
+# A row counts as a treatment recommendation if it contains one of these words.
+TREATMENT_WORDS = re.compile(
+    r"\b(spray|dust|broadcast|insecticid\w*|fungicid\w*|pesticid\w*|apply|application|treat\w*|release|bioagent\w*)\b",
+    re.IGNORECASE)
 
 CHUNK_SIZE = 1500      # characters per chunk (keeps table rows with their headings)
 CHUNK_OVERLAP = 300    # characters shared between neighbouring chunks
-ORIGINAL_CHUNK_OVERLAP = 200  # overlap used by main.py for data/chunks.txt
 MIN_CHUNK_CHARS = 40   # ignore tiny fragments such as lone page numbers
+MIN_TABLE_CHARS = 15   # table rows can be short ("Whorl maggot: 25% damaged leaves")
+TABLE_ROW_CHARS = 1500  # long table rows are cut into pieces of at most this size
 
 MAX_UPLOAD_MB = 25
 MAX_PAGES = 500
 
 # Increase this when the way text is cleaned or embedded changes.
 # The index is then rebuilt automatically from the stored files.
-INDEX_VERSION = 3
+INDEX_VERSION = 6
 
 ORIGINAL_DOC_ID = "original-chunks-txt"
 
@@ -115,7 +134,7 @@ Rules you must always follow:
 4. If some of the evidence answers the question, give that answer, even if it is incomplete.
 5. Only if NONE of the evidence is about the question, reply with exactly this sentence and nothing else:
 {REFUSAL_MESSAGE}
-6. Never invent pesticide names, doses, dates, variety names or recommendations. Report treatments and doses exactly as the document states them.
+6. Never invent pesticide names, doses, dates, variety names or recommendations. Copy treatments, doses, times of day and quantities exactly as the document states them, word for word. Never swap or rephrase them (for example "light traps at night, yellow pan traps by day" must not become the opposite).
 7. Write in simple, clear English for a farmer. Start directly with the answer, then use short bullet points. Never repeat the same item twice.
 8. End each bullet point with the evidence block number it came from, like [1] or [2]."""
 
@@ -132,6 +151,7 @@ class AnswerResult:
     best_score: float | None = None
     query_info: dict = field(default_factory=dict)
     model: str | None = None
+    mode: str = "ai"  # "ai" (written by the LLM) or "verbatim" (a table row copied exactly)
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +250,35 @@ def tidy_answer(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def common_name(label: str) -> str:
+    """The everyday name in a table row heading, without the Latin name:
+    "Brown planthopper Nilaparvata lugens" -> "Brown planthopper",
+    "Blast : Pyricularia grisea (Magnaporthe grisea)" -> "Blast".
+    (A capitalised word after the first word starts the Latin name.)"""
+    words = re.split(r"[:(]", label, maxsplit=1)[0].split()
+    cut = next((i for i, word in enumerate(words) if i > 0 and word[:1].isupper()), len(words))
+    return " ".join(words[:cut])
+
+
+def row_match_score(label: str, keywords: list[str]) -> float:
+    """How well does this table row (by its heading) match the question?
+    0.0 means it is not the row the question is about; up to 2.0 is a perfect match.
+
+    The match must work both ways: the question must name most of the heading's
+    words, and the heading must cover most of what the question asks. Generic
+    words ("rice", "disease", "insecticide") don't count, so "Rice tungro
+    disease" is not the row for blast, and a row headed "Nursery" is not the
+    row for "seed rate for a rice nursery".
+    """
+    name = set(nlp.tokenize(common_name(label))) - GENERIC_NAME_WORDS
+    asked = set(keywords) - GENERIC_NAME_WORDS
+    if not name or not asked:
+        return 0.0
+    shared = len(name & asked)
+    name_share, asked_share = shared / len(name), shared / len(asked)
+    return name_share + asked_share if min(name_share, asked_share) >= VERBATIM_LABEL_SHARE else 0.0
+
+
 def remove_repeated_lines(text: str) -> str:
     """Small models sometimes get stuck repeating a line. Keep each
     non-empty line only once."""
@@ -245,20 +294,200 @@ def remove_repeated_lines(text: str) -> str:
     return "\n".join(kept).strip()
 
 
-def extract_pdf_pages(file_bytes: bytes) -> tuple[list[tuple[int, str]], int, int]:
-    """Return ([(page_number, cleaned_text), ...], page_count, failed_pages).
-    Raises an exception if the PDF cannot be opened."""
+def search_text(chunk: dict) -> str:
+    """The text that is embedded, keyword-indexed and shown to the re-ranker:
+    the passage plus, for table rows, the heading of its table."""
+    context = chunk.get("context")
+    return f"{context}. {chunk['text']}" if context else chunk["text"]
+
+
+def _usable_caption(text: str) -> bool:
+    return len(re.findall(r"[A-Za-z]", text)) >= 5 and len(text) <= 160
+
+
+def _table_caption(body_page, bbox, carried: str) -> str:
+    """Heading of a table: the last text line just above it. A table at the
+    very top of a page continues the table from the previous page."""
+    top = bbox[1]
+    if top <= 100:
+        return carried
+    above = body_page.within_bbox((0, max(0.0, top - 45), body_page.width, top)).extract_text() or ""
+    lines = [line.strip() for line in nlp.normalize_text(above).splitlines() if line.strip()]
+    return lines[-1] if lines and _usable_caption(lines[-1]) else ""
+
+
+def _plumber_tables(page, carried: str) -> tuple[list[dict], str | None, str]:
+    """Find the real tables of one page (drawn borders) with pdfplumber.
+
+    Returns (tables, text outside the tables, heading to carry to the next page).
+    Each table is {"caption": str, "rows": [[cell, ...], ...]}.
+    """
+    found = []
+    for table in page.find_tables():
+        rows = table.extract()
+        if len(rows) >= 2 and max(len(row) for row in rows) >= 2:
+            found.append((table.bbox, rows))
+    if not found:
+        page.flush_cache()
+        return [], None, ""
+    found.sort(key=lambda item: item[0][1])
+    boxes = [bbox for bbox, _ in found]
+
+    def outside_tables(obj) -> bool:
+        if obj.get("object_type") != "char":
+            return True
+        x, y = (obj["x0"] + obj["x1"]) / 2, (obj["top"] + obj["bottom"]) / 2
+        return not any(b[0] <= x <= b[2] and b[1] <= y <= b[3] for b in boxes)
+
+    body = page.filter(outside_tables)
+    text = body.extract_text() or ""
+    tables = []
+    for position, (bbox, rows) in enumerate(found):
+        # Only the first table on a page can continue a table from the previous page.
+        caption = _table_caption(body, bbox, carried if position == 0 else "")
+        tables.append({"caption": caption, "rows": rows})
+    # A table that reaches the bottom of the page probably continues on the next one.
+    carry = tables[-1]["caption"] if boxes[-1][3] > page.height - 150 else ""
+    page.flush_cache()
+    return tables, text, carry
+
+
+def extract_pdf_pages(file_bytes: bytes) -> tuple[list[dict], int, int]:
+    """Read a PDF page by page.
+
+    Returns (pages, page_count, failed_pages) where each page is
+    {"page": number, "text": text outside tables, "tables": [...]}.
+    Tables are found with pdfplumber; if that fails the page is read as
+    plain text with pypdf. Raises an exception if the PDF cannot be opened.
+    """
     reader = PdfReader(io.BytesIO(file_bytes))
     if reader.is_encrypted and not reader.decrypt(""):
         raise PermissionError("password-protected")
+
+    plumber = None
+    try:
+        plumber = pdfplumber.open(io.BytesIO(file_bytes), password="" if reader.is_encrypted else None)
+    except Exception:
+        plumber = None  # table detection is a bonus, not a requirement
+
     pages = []
     failed = 0
-    for index, page in enumerate(reader.pages):
-        try:
-            pages.append((index + 1, nlp.normalize_text(page.extract_text() or "")))
-        except Exception:
-            failed += 1
+    carried = ""
+    try:
+        for index, page in enumerate(reader.pages):
+            tables, outside_text = [], None
+            if plumber is not None:
+                try:
+                    tables, outside_text, carried = _plumber_tables(plumber.pages[index], carried)
+                except Exception:
+                    tables, outside_text, carried = [], None, ""
+            if tables:
+                pages.append({"page": index + 1, "text": nlp.normalize_text(outside_text or ""),
+                              "tables": tables})
+                continue
+            try:
+                text = nlp.normalize_text(page.extract_text() or "")
+            except Exception:
+                failed += 1
+                continue
+            pages.append({"page": index + 1, "text": text, "tables": []})
+    finally:
+        if plumber is not None:
+            plumber.close()
     return pages, len(reader.pages), failed
+
+
+def table_to_passages(rows: list[list]) -> list[tuple[str, str, str | None]]:
+    """Turn one table into (row heading, passage, full row) triples that never mix up rows.
+
+    - Two columns (e.g. pest | treatment): one passage per row, starting with
+      the row heading, so "Brown planthopper: Avoid excess nitrogen ..." can't
+      blend into the "Thrips" row above it.
+    - More columns: rows are grouped under the table's column headings
+      (these passages have no row heading).
+    """
+    cleaned = [[nlp.normalize_text(cell or "") for cell in row] for row in rows]
+    cleaned = [row for row in cleaned if any(row)]
+    if not cleaned:
+        return []
+
+    def one_line(cell: str) -> str:
+        return " ".join(cell.split())
+
+    passages = []
+    if max(len(row) for row in cleaned) == 2:
+        for label_cell, body in cleaned:
+            if not body:
+                continue
+            label = one_line(label_cell)
+            prefix = f"{label}: " if label else ""
+            pieces = split_into_chunks(body, max(300, TABLE_ROW_CHARS - len(prefix)), 150)
+            for part in pieces:
+                # A long row is stored in several pieces; each keeps the complete
+                # row so that it can be shown exactly as written.
+                passages.append((label, prefix + part, body if len(pieces) > 1 else None))
+        return passages
+
+    header = " | ".join(one_line(cell) for cell in cleaned[0])
+    body_rows = [" | ".join(one_line(cell) for cell in row) for row in cleaned[1:]] or [header]
+    current = ""
+    for row in body_rows:
+        if current and len(current) + len(row) > CHUNK_SIZE:
+            passages.append(("", f"Columns: {header}\n{current}", None))
+            current = ""
+        current = f"{current}\n{row}" if current else row
+    if current:
+        passages.append(("", f"Columns: {header}\n{current}", None))
+    return passages
+
+
+def build_chunk_records(doc_id: str, pages: list[dict]) -> list[dict]:
+    """Chunks for a PDF: ordinary text is cut into overlapping chunks, each
+    table row (or row group) becomes its own chunk with its table heading."""
+    records = []
+
+    def add(text: str, page_number: int, kind: str, context: str | None = None,
+            label: str = "", full_row: str | None = None) -> None:
+        record = {
+            "chunk_id": f"{doc_id}-{len(records) + 1}",
+            "doc_id": doc_id,
+            "text": text,
+            "page": page_number,   # page position inside the PDF file
+            "chunk_number": len(records) + 1,
+            "kind": kind,
+        }
+        if context:
+            record["context"] = context
+        if label:
+            record["label"] = label   # the table row's heading, e.g. "Brown spot"
+        if full_row:
+            record["row_full"] = full_row  # the whole row, when it was split into pieces
+        records.append(record)
+
+    for page in pages:
+        for chunk_text in split_into_chunks(page["text"]):
+            if len(chunk_text) >= MIN_CHUNK_CHARS:
+                add(chunk_text, page["page"], "text")
+        for table in page["tables"]:
+            for label, passage, full_row in table_to_passages(table["rows"]):
+                if len(passage) >= MIN_TABLE_CHARS:
+                    add(passage, page["page"], "table", table["caption"], label, full_row)
+    return records
+
+
+def assign_crops(records: list[dict]) -> None:
+    """Label every chunk with the crop its page (or neighbourhood) is about,
+    using the crop names found in the surrounding text. Chunks without a
+    clear crop get None and are never penalised."""
+    # One unit per page for PDFs, one per chunk for data/chunks.txt (no pages).
+    unit_of = [r["page"] if r.get("page") is not None else r["chunk_number"] for r in records]
+    units = sorted(set(unit_of))
+    counts = {unit: nlp.count_crops("") for unit in units}
+    for record, unit in zip(records, unit_of):
+        counts[unit].update(nlp.count_crops(record["text"]))
+    labels = dict(zip(units, nlp.label_crops([counts[u] for u in units])))
+    for record, unit in zip(records, unit_of):
+        record["crop"] = labels[unit]
 
 
 def get_installed_llm() -> str | None:
@@ -297,8 +526,7 @@ class KnowledgeBase:
         self.chunks = []
         self.embeddings = np.zeros((0, self.embedding_dim), dtype=np.float32)
         self.bm25 = nlp.BM25Index([])
-        self._chunk_tokens = []
-        self._keyword_cache = {}
+        self._page_intro = {}
         self._load()
 
         # Import the original rice chunks once, on the very first start.
@@ -335,7 +563,7 @@ class KnowledgeBase:
             # The files are out of sync (e.g. the app was closed while saving).
             # The chunk texts are safe in chunks.json, so rebuild the vectors.
             print("Embeddings file missing or out of sync. Rebuilding embeddings...")
-            self.embeddings = self._embed([c["text"] for c in self.chunks])
+            self.embeddings = self._embed([search_text(c) for c in self.chunks])
             self._save()
         self._refresh_keyword_index()
 
@@ -373,13 +601,15 @@ class KnowledgeBase:
 
     def _refresh_keyword_index(self) -> None:
         """(Re)build the BM25 keyword index. Takes well under a second."""
-        self._chunk_tokens = [nlp.tokenize(c["text"]) for c in self.chunks]
-        self.bm25 = nlp.BM25Index(self._chunk_tokens)
-        self._keyword_cache = {}
-        # The start of each page (usually its heading) - context for the re-ranker.
+        self.bm25 = nlp.BM25Index([nlp.tokenize(search_text(c)) for c in self.chunks])
+        # A second keyword index over just the table row headings ("Stem borer
+        # Scirpophaga incertulas"). Headings are short, so no length correction.
+        self.label_bm25 = nlp.BM25Index([nlp.tokenize(c.get("label", "")) for c in self.chunks], b=0.0)
+        # The start of each page's ordinary text (usually its heading) is extra
+        # context for the re-ranker.
         self._page_intro = {}
         for c in self.chunks:
-            if c.get("page") is not None:
+            if c.get("page") is not None and c.get("kind", "text") == "text":
                 self._page_intro.setdefault((c["doc_id"], c["page"]), c["text"][:PAGE_CONTEXT_CHARS])
 
     # ----- embeddings ---------------------------------------------------------
@@ -425,10 +655,6 @@ class KnowledgeBase:
         if not parsed:
             return "data/chunks.txt does not contain any chunks."
 
-        # main.py cut the text every 800 characters with 200 overlapping, so
-        # the full text can be rebuilt exactly for the statistics.
-        full_text = parsed[0][1] + "".join(t[ORIGINAL_CHUNK_OVERLAP:] for _, t in parsed[1:])
-
         texts = [nlp.normalize_text(t) for _, t in parsed]
         vectors = self._reuse_original_embeddings(texts)
         reused = vectors is not None
@@ -445,7 +671,6 @@ class KnowledgeBase:
             "pages": None,
             "chunk_count": len(parsed),
             "added_at": datetime.now().isoformat(timespec="seconds"),
-            "stats": nlp.text_statistics(nlp.normalize_text(full_text)),
         }
         records = [
             {
@@ -454,9 +679,11 @@ class KnowledgeBase:
                 "text": text,
                 "page": None,          # not recorded in chunks.txt
                 "chunk_number": n,
+                "kind": "text",
             }
             for (n, _), text in zip(parsed, texts)
         ]
+        assign_crops(records)
         self.state["original_chunks_imported"] = True
         self._add_document_with_vectors(doc, records, vectors)
 
@@ -542,24 +769,14 @@ class KnowledgeBase:
 
         file_hash = hashlib.sha256(file_bytes).hexdigest()
         doc_id = file_hash[:16]
-        records = []
-        for page_number, page_text in pages:
-            for chunk_text in split_into_chunks(page_text):
-                if len(chunk_text) < MIN_CHUNK_CHARS:
-                    continue
-                records.append({
-                    "chunk_id": f"{doc_id}-{len(records) + 1}",
-                    "doc_id": doc_id,
-                    "text": chunk_text,
-                    "page": page_number,   # page position inside the PDF file
-                    "chunk_number": len(records) + 1,
-                })
+        records = build_chunk_records(doc_id, pages)
 
         if not records:
             return {"status": "error",
                     "message": f"No readable text was found in '{name}'. It is probably a scanned "
                                f"(image-only) PDF. OCR is not included in this version."}
 
+        assign_crops(records)
         if not stored_path.exists():
             stored_path.write_bytes(file_bytes)
 
@@ -572,11 +789,10 @@ class KnowledgeBase:
             "pages": page_count,
             "chunk_count": len(records),
             "added_at": added_at or datetime.now().isoformat(timespec="seconds"),
-            "stats": nlp.text_statistics("\n\n".join(text for _, text in pages)),
         }
 
         try:
-            vectors = self._embed([c["text"] for c in records])
+            vectors = self._embed([search_text(c) for c in records])
             self._add_document_with_vectors(doc, records, vectors)
         except Exception as error:
             return {"status": "error", "message": f"Failed to index '{name}': {error}"}
@@ -616,22 +832,13 @@ class KnowledgeBase:
 
         return f"Removed '{doc['display_name']}'."
 
-    def document_keywords(self, doc_id: str, n: int = 8) -> list[str]:
-        """Top TF-IDF keywords of a document (cached until the index changes)."""
-        if doc_id not in self._keyword_cache:
-            token_lists = [tokens for tokens, c in zip(self._chunk_tokens, self.chunks)
-                           if c["doc_id"] == doc_id]
-            self._keyword_cache[doc_id] = nlp.top_keywords(token_lists, self.bm25.idf, n)
-        return self._keyword_cache[doc_id]
-
     # ----- retrieval ----------------------------------------------------------
 
     def search(self, question: str, top_k: int = DEFAULT_TOP_K,
                previous_question: str | None = None) -> tuple[list[dict], dict]:
         """Hybrid search + re-ranking. Returns (hits, query_info).
 
-        Each hit: {"chunk", "score" (re-ranker relevance 0-1),
-                   "semantic" (embedding similarity), "keyword" (BM25 score)}
+        Each hit: {"chunk", "score" (re-ranker relevance 0-1)}
         """
         query_info = nlp.build_search_query(question, previous_question)
         if not self.chunks:
@@ -641,15 +848,32 @@ class KnowledgeBase:
         # 1. Semantic search (meaning)
         query_vector = self._embed([query], is_query=True)[0]
         semantic = self.embeddings @ query_vector
-        semantic_rank = np.argsort(-semantic)[:CANDIDATES_PER_METHOD]
 
-        # 2. Keyword search (BM25)
+        # 2. Keyword search (BM25), over the whole text and over table row headings
         keyword = self.bm25.scores(query_info["keywords"])
-        keyword_rank = [i for i in np.argsort(-keyword)[:CANDIDATES_PER_METHOD] if keyword[i] > 0]
+        heading = self.label_bm25.scores(query_info["keywords"])
 
-        # 3. Reciprocal Rank Fusion: reward chunks ranked high by either method
+        # If the question names a crop, passages about a different crop are
+        # pushed down in both rankings (passages with no clear crop are not).
+        crops = set(query_info["crops"])
+        if crops:
+            off_crop = np.array([c.get("crop") is not None and c["crop"] not in crops
+                                 for c in self.chunks])
+            semantic = semantic - OFF_CROP_PENALTY * off_crop
+            keyword = np.where(off_crop, keyword * OFF_CROP_KEYWORD_FACTOR, keyword)
+            heading = np.where(off_crop, heading * OFF_CROP_KEYWORD_FACTOR, heading)
+
+        semantic_rank = np.argsort(-semantic)[:CANDIDATES_PER_METHOD]
+        keyword_rank = [i for i in np.argsort(-keyword)[:CANDIDATES_PER_METHOD] if keyword[i] > 0]
+        # Only strong heading matches count (at least HEADING_MIN_SHARE of the best one),
+        # so a common word like "rice" in a heading doesn't flood the list.
+        strongest = float(heading.max()) if len(heading) else 0.0
+        heading_rank = [i for i in np.argsort(-heading)[:CANDIDATES_PER_METHOD]
+                        if strongest > 0 and heading[i] >= HEADING_MIN_SHARE * strongest]
+
+        # 3. Reciprocal Rank Fusion: reward chunks ranked high by any method
         fused = {}
-        for ranking in (semantic_rank, keyword_rank):
+        for ranking in (semantic_rank, keyword_rank, heading_rank):
             for position, index in enumerate(ranking):
                 fused[int(index)] = fused.get(int(index), 0.0) + 1.0 / (RRF_K + position + 1)
         candidates = sorted(fused, key=fused.get, reverse=True)[:RERANK_CANDIDATES]
@@ -667,15 +891,15 @@ class KnowledgeBase:
         order = sorted(candidates, key=final.get, reverse=True)[:top_k]
 
         relevance_of = dict(zip(candidates, relevance))
-        hits = [{"chunk": self.chunks[i],
-                 "score": float(relevance_of[i]),
-                 "semantic": float(semantic[i]),
-                 "keyword": float(keyword[i])}
-                for i in order]
+        hits = [{"chunk": self.chunks[i], "score": float(relevance_of[i])} for i in order]
         query_info["best_relevance"] = float(relevance.max())
         return hits, query_info
 
     def _with_page_context(self, chunk: dict) -> str:
+        """Table rows already carry their table heading; other chunks get the
+        start of their page."""
+        if chunk.get("context"):
+            return search_text(chunk)
         intro = self._page_intro.get((chunk["doc_id"], chunk.get("page")))
         if intro and not chunk["text"].startswith(intro[:50]):
             return f"{intro} ... {chunk['text']}"
@@ -690,16 +914,90 @@ class KnowledgeBase:
             return f"Source: {doc['display_name']}, Page {chunk['page']}"
         return f"Source: {doc['display_name']}"
 
+    def _short_citation(self, chunk: dict) -> str:
+        """A compact label for the interface, e.g. 'AGRICULTURE.pdf · Page 66'."""
+        doc = self.documents[chunk["doc_id"]]
+        if doc["source_type"] == "original":
+            return f"Original rice collection · Chunk {chunk['chunk_number']} (no page number)"
+        if chunk.get("page") is not None:
+            return f"{doc['display_name']} · Page {chunk['page']}"
+        return doc["display_name"]
+
+    def _matching_table_row(self, hit: dict, keywords: list[str]) -> tuple[str, str, float] | None:
+        """If this passage is a treatment row of a table about what the
+        question names (for example the "Brown planthopper" row), return
+        (row heading, the whole row exactly as written, match score). Otherwise None.
+
+        Only rows that recommend a treatment are used: a row like "Seed rate:
+        20 kg per hectare" is left to the language model, because such generic
+        headings appear in many different tables."""
+        chunk = hit["chunk"]
+        label = chunk.get("label")
+        if chunk.get("kind") != "table" or not label:
+            return None
+        prefix = f"{label}: "
+        body = chunk.get("row_full") or (chunk["text"][len(prefix):] if chunk["text"].startswith(prefix)
+                                         else chunk["text"])
+        if not TREATMENT_WORDS.search(body):
+            return None
+        # Compare the question with the common name before ":" or "(" - for
+        # "Blast : Pyricularia grisea (...)" that is just "Blast".
+        score = row_match_score(label, keywords)
+        if score <= 0:
+            return None
+        # Prefer the row that also contains the other words of the question
+        # (for "green leafhopper in the nursery": the row that mentions the nursery).
+        extra = (set(keywords) - GENERIC_NAME_WORDS) - set(nlp.tokenize(common_name(label)))
+        if extra:
+            score += 0.5 * len(extra & set(nlp.tokenize(body))) / len(extra)
+        return label, body, score
+
+    def _pick_verbatim_row(self, hits: list[dict], query_info: dict) -> tuple[str, str, dict] | None:
+        """Among all the candidate passages, the treatment row that best matches the
+        pest or disease the question names: (row heading, exact row text, hit).
+
+        Rows about a different crop are ignored when the question names a crop.
+        If equally good rows from different crops compete, nothing is picked
+        (the question is ambiguous), and the language model handles it."""
+        crops = set(query_info["crops"])
+        found = []
+        for hit in hits:
+            if crops and hit["chunk"].get("crop") is not None and hit["chunk"]["crop"] not in crops:
+                continue
+            row = self._matching_table_row(hit, query_info["keywords"])
+            if row is not None:
+                found.append((row[2], hit, row))
+        if not found:
+            return None
+        best_score = max(score for score, _, _ in found)
+        leaders = [item for item in found if item[0] == best_score]   # still in rank order
+        if len({item[1]["chunk"].get("crop") for item in leaders}) > 1:
+            return None
+        _, hit, row = leaders[0]
+        return row[0], row[1], hit
+
     # ----- answering ---------------------------------------------------------
 
     def answer(self, question: str, min_relevance: float = DEFAULT_MIN_RELEVANCE,
-               top_k: int = DEFAULT_TOP_K, previous_question: str | None = None) -> AnswerResult:
+               top_k: int = DEFAULT_TOP_K, previous_question: str | None = None,
+               on_progress: Callable[[str], None] | None = None,
+               verbatim_rows: bool = True) -> AnswerResult:
+        """Answer a question. `on_progress` (optional) is called with a short
+        message at each stage, so the interface can show what is happening.
+
+        With `verbatim_rows` on, a question whose best match is a table row about
+        the pest or disease it names is answered with that row copied exactly,
+        so doses can never be changed by the language model."""
+        progress = on_progress or (lambda message: None)
         if not self.chunks:
             return AnswerResult(
                 answer="The knowledge base is empty. Please upload a PDF document first.",
                 status="no_documents")
 
-        hits, query_info = self.search(question, top_k, previous_question)
+        progress("Searching your documents...")
+        # Search through all candidates; the language model only gets the best top_k.
+        candidates, query_info = self.search(question, max(top_k, VERBATIM_SCAN_HITS), previous_question)
+        hits = candidates[:top_k]
         best_score = query_info.get("best_relevance")
 
         # Nothing relevant enough -> refuse without calling the LLM at all.
@@ -707,6 +1005,19 @@ class KnowledgeBase:
         if not relevant:
             return AnswerResult(answer=REFUSAL_MESSAGE, status="insufficient",
                                 best_score=best_score, query_info=query_info)
+
+        # A treatment row about the pest or disease the question names is shown
+        # exactly as written, so the language model cannot change its doses.
+        picked = self._pick_verbatim_row(candidates, query_info) if verbatim_rows else None
+        if picked is not None:
+            label, row_text, hit = picked
+            top = hit["chunk"]
+            return AnswerResult(
+                answer=f"{label}\n{row_text}", status="answered", mode="verbatim",
+                sources=[{"number": 1, "citation": self._citation(top),
+                          "label": self._short_citation(top), "row_label": label,
+                          "score": round(hit["score"], 3), "text": row_text}],
+                best_score=best_score, query_info=query_info)
 
         evidence_blocks = []
         for number, hit in enumerate(relevant, start=1):
@@ -722,9 +1033,11 @@ class KnowledgeBase:
 
         all_sources = [
             {"number": n, "citation": self._citation(h["chunk"]),
+             "label": self._short_citation(h["chunk"]),
              "score": round(h["score"], 3), "text": h["chunk"]["text"]}
             for n, h in enumerate(relevant, start=1)
         ]
+        progress(f"Reading {len(relevant)} passages and writing the answer...")
 
         def failed(message: str) -> AnswerResult:
             return AnswerResult(answer=message, status="llm_error", sources=all_sources,
@@ -742,7 +1055,7 @@ class KnowledgeBase:
                     {"role": "user", "content": user_message},
                 ],
                 options={
-                    "temperature": 0.1,
+                    "temperature": 0.0,  # deterministic: same question, same answer
                     "repeat_penalty": 1.15,  # discourages repeating the same text
                     "num_ctx": 6144,  # room for 5 passages of 1500 characters
                     "num_predict": 700,

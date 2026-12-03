@@ -17,6 +17,23 @@ import nlp
 
 st.set_page_config(page_title="Farmers Assistant Chatbot", page_icon="🌾", layout="wide")
 
+st.markdown(
+    """
+    <style>
+    .block-container { max-width: 940px; padding-top: 2.5rem; }
+    mark { background: #fff1a8; padding: 0 3px; border-radius: 3px; }
+    .source-text { font-size: 0.9rem; line-height: 1.6; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+EXAMPLE_QUESTIONS = [
+    "How can brown planthopper be managed in rice?",
+    "What is the seed rate for a rice nursery?",
+    "Which fungicides control blast disease?",
+]
+
 
 # ---------------------------------------------------------------------------
 # Load the backend once. st.cache_resource keeps the same object between
@@ -24,7 +41,7 @@ st.set_page_config(page_title="Farmers Assistant Chatbot", page_icon="🌾", lay
 # user clicks something.
 # ---------------------------------------------------------------------------
 
-@st.cache_resource(show_spinner="Loading the language models and document index (first start can take a few minutes)...")
+@st.cache_resource(show_spinner="Loading the language models and document index (the first start can take a few minutes)...")
 def get_knowledge_base() -> backend.KnowledgeBase:
     return backend.KnowledgeBase()
 
@@ -39,92 +56,120 @@ def escape_markdown(text: str) -> str:
     return re.sub(r"([\\`*_{}\[\]<>#|$~])", r"\\\1", text)
 
 
-def show_query_info(query_info: dict) -> None:
-    """Show how the question was processed (NLP steps)."""
-    if not query_info:
-        return
-    lines = [f"**Searched for:** {escape_markdown(query_info['query'])}"]
-    lines += [f"- {escape_markdown(note)}" for note in query_info.get("notes", [])]
-    if query_info.get("keywords"):
-        lines.append("**Keywords:** " + ", ".join(f"`{k}`" for k in query_info["keywords"]))
-    with st.expander("🔎 How I understood your question"):
-        st.markdown("\n".join(lines))
+def ask_example(question: str) -> None:
+    st.session_state.pending_question = question
 
 
-def show_sources(sources: list[dict], keywords: list[str]) -> None:
+# ---------------------------------------------------------------------------
+# Showing answers
+# ---------------------------------------------------------------------------
+
+def render_sources(sources: list[dict], keywords: list[str]) -> None:
     if not sources:
         return
-    with st.expander(f"📚 Sources used ({len(sources)})"):
+    labels = list(dict.fromkeys(source["label"] for source in sources))
+    st.markdown(" ".join(f":green-badge[📄 {escape_markdown(label)}]" for label in labels))
+    with st.expander(f"Show the source text ({len(sources)})"):
         for source in sources:
-            st.markdown(f"**[{source['number']}] {escape_markdown(source['citation'])}**  "
-                        f"\n_Relevance: {source['score']:.0%}_")
+            st.markdown(f"**[{source['number']}] {escape_markdown(source['label'])}**")
             # Safe: highlight_html escapes the PDF text before adding <mark> tags.
             st.markdown(
-                f"<div style='font-size:0.9em; line-height:1.5'>"
-                f"{nlp.highlight_html(source['text'][:1500], keywords)}</div>",
+                f"<div class='source-text'>{nlp.highlight_html(source['text'][:1500], keywords)}</div>",
                 unsafe_allow_html=True)
             st.divider()
 
 
-def show_assistant_message(message: dict) -> None:
+def render_verbatim(message: dict) -> None:
+    """A table row shown exactly as it is written in the document."""
+    query_info = message.get("query_info", {})
+    source = message["sources"][0]
+    st.markdown("Here is what the document says. It is **copied exactly**, not rewritten by the AI:")
+    with st.container(border=True):
+        st.markdown(f"**{escape_markdown(source['row_label'])}**")
+        # Safe: highlight_html escapes the PDF text before adding <mark> tags.
+        st.markdown(
+            f"<div class='source-text'>{nlp.highlight_html(source['text'], query_info.get('keywords', []))}</div>",
+            unsafe_allow_html=True)
+    if query_info.get("notes"):
+        st.caption("ℹ️ " + escape_markdown(" · ".join(query_info["notes"])))
+    st.markdown(f":green-badge[📄 {escape_markdown(source['label'])}]")
+    st.caption("Doses and amounts are the document's own. Open the PDF page to see the whole table.")
+
+
+def render_assistant(message: dict) -> None:
     status = message["status"]
     answer = message["answer"]
+    query_info = message.get("query_info", {})
+
+    if status == "answered" and message.get("mode") == "verbatim":
+        render_verbatim(message)
+        return
+
     if status == "llm_error":
         st.error(answer)
     elif status in ("insufficient", "no_documents"):
         st.warning(answer)
         if status == "insufficient":
-            st.caption("Tip: answers come only from the documents in the knowledge base. "
-                       "Try rephrasing the question, or upload a PDF that covers this topic.")
+            st.caption("Answers come only from the documents in the knowledge base. "
+                       "Try rephrasing the question, or add a PDF that covers this topic.")
     else:
         # Two spaces before a newline make Markdown keep the model's line breaks.
         st.markdown(answer.replace("$", r"\$").replace("\n", "  \n"))
-        model = f" Generated by {message['model']}." if message.get("model") else ""
-        st.caption("AI-generated summary of the sources below. Please check it against "
-                   "the source text before acting on it." + model)
-    query_info = message.get("query_info", {})
-    show_query_info(query_info)
-    show_sources(message.get("sources", []), query_info.get("keywords", []))
+        if query_info.get("notes"):
+            st.caption("ℹ️ " + escape_markdown(" · ".join(query_info["notes"])))
+
+    render_sources(message.get("sources", []), query_info.get("keywords", []))
+
+    if status == "answered":
+        model = f" Written by {message['model']}." if message.get("model") else ""
+        st.caption("AI-generated from the sources above. Please check the source text "
+                   "before acting on it." + model)
 
 
 kb = get_knowledge_base()
 
 for key, default in [("messages", []), ("upload_results", []),
-                     ("confirm_delete", None), ("notice", None)]:
+                     ("notice", None), ("pending_question", None)]:
     if key not in st.session_state:
         st.session_state[key] = default
 
+documents = kb.list_documents()
+llm_ok, llm_message = get_llm_status()
+
 
 # ---------------------------------------------------------------------------
-# Sidebar: uploads, document list, settings
+# Sidebar: knowledge base
 # ---------------------------------------------------------------------------
 
 with st.sidebar:
-    st.header("📄 Knowledge base")
+    st.subheader("📚 Knowledge base")
+    passage_total = sum(doc["chunk_count"] for doc in documents)
+    st.caption(f"{len(documents)} document(s) · {passage_total:,} searchable passages")
 
-    # --- Upload ---
-    with st.form("upload_form", clear_on_submit=True):
-        uploaded_files = st.file_uploader(
-            f"Upload PDF documents (max {backend.MAX_UPLOAD_MB} MB each)",
-            type=["pdf"],
-            accept_multiple_files=True,
-        )
-        submitted = st.form_submit_button("Add to knowledge base", type="primary")
+    with st.expander("➕ Add PDF documents", expanded=not documents):
+        with st.form("upload_form", clear_on_submit=True, border=False):
+            uploaded_files = st.file_uploader(
+                f"PDF files, up to {backend.MAX_UPLOAD_MB} MB each",
+                type=["pdf"],
+                accept_multiple_files=True,
+            )
+            submitted = st.form_submit_button("Add to knowledge base", type="primary")
 
-    if submitted:
-        if not uploaded_files:
-            st.session_state.upload_results = [
-                {"status": "error", "message": "Please choose at least one PDF file first."}]
-        else:
-            results = []
-            for uploaded in uploaded_files:
-                with st.status(f"Processing {uploaded.name}...", expanded=False) as status:
-                    status.write("Checking file, extracting text, creating embeddings...")
-                    result = kb.add_pdf(uploaded.getvalue(), uploaded.name)
-                    state = {"added": "complete", "duplicate": "complete"}.get(result["status"], "error")
-                    status.update(label=uploaded.name, state=state)
-                results.append(result)
-            st.session_state.upload_results = results
+        if submitted:
+            if not uploaded_files:
+                st.session_state.upload_results = [
+                    {"status": "error", "message": "Please choose at least one PDF file first."}]
+            else:
+                results = []
+                for uploaded in uploaded_files:
+                    with st.status(f"Processing {uploaded.name}...", expanded=False) as status:
+                        status.write("Checking the file, reading tables and text, creating the search index...")
+                        result = kb.add_pdf(uploaded.getvalue(), uploaded.name)
+                        state = "complete" if result["status"] in ("added", "duplicate") else "error"
+                        status.update(label=uploaded.name, state=state)
+                    results.append(result)
+                st.session_state.upload_results = results
+                st.rerun()
 
     for result in st.session_state.upload_results:
         if result["status"] == "added":
@@ -138,114 +183,114 @@ with st.sidebar:
         st.success(st.session_state.notice)
         st.session_state.notice = None
 
-    # --- Document list ---
-    documents = kb.list_documents()
-    st.subheader(f"Available documents ({len(documents)})")
-
     if not documents:
-        st.info("No documents yet. Upload a PDF to get started.")
+        st.info("No documents yet. Add a PDF to start asking questions.")
 
     for doc in documents:
+        is_original = doc["source_type"] == "original"
         with st.container(border=True):
-            if doc["source_type"] == "original":
-                st.markdown("**🌾 Original rice collection**")
-                st.caption(f"From data/chunks.txt · {doc['chunk_count']} chunks · "
-                           "page numbers not available")
+            if is_original:
+                st.markdown("**Original rice collection**  \n:blue-badge[From data/chunks.txt]")
+                st.caption(f"{doc['chunk_count']:,} passages · page numbers not available")
             else:
-                st.markdown(f"**📘 {escape_markdown(doc['display_name'])}**")
-                st.caption(f"Uploaded · {doc['pages']} pages · {doc['chunk_count']} chunks")
-            keywords = kb.document_keywords(doc["doc_id"], 6)
-            if keywords:
-                st.caption("Keywords: " + ", ".join(keywords))
+                st.markdown(f"**{escape_markdown(doc['display_name'])}**  \n:green-badge[Uploaded]")
+                st.caption(f"{doc['pages']} pages · {doc['chunk_count']:,} passages")
 
-            if st.session_state.confirm_delete == doc["doc_id"]:
-                st.warning("Remove this document from the knowledge base?")
-                col_yes, col_no = st.columns(2)
-                if col_yes.button("Yes, remove", key=f"yes_{doc['doc_id']}", type="primary"):
+            with st.popover("Remove"):
+                st.write("Remove this document from the knowledge base?")
+                if is_original:
+                    st.caption("Your file data/chunks.txt is not deleted. You can add it back later.")
+                if st.button("Yes, remove it", key=f"remove_{doc['doc_id']}", type="primary"):
                     st.session_state.notice = kb.remove_document(doc["doc_id"])
-                    st.session_state.confirm_delete = None
                     st.session_state.upload_results = []
                     st.rerun()
-                if col_no.button("Cancel", key=f"no_{doc['doc_id']}"):
-                    st.session_state.confirm_delete = None
-                    st.rerun()
-            elif st.button("Remove", key=f"remove_{doc['doc_id']}"):
-                st.session_state.confirm_delete = doc["doc_id"]
-                st.rerun()
 
-    has_original = any(d["source_type"] == "original" for d in documents)
+    has_original = any(doc["source_type"] == "original" for doc in documents)
     if backend.ORIGINAL_CHUNKS_FILE.exists():
-        label = "Re-import data/chunks.txt" if has_original else "Restore original rice collection"
+        label = "Re-import data/chunks.txt" if has_original else "Restore the original rice collection"
         if st.button(label, help="Rebuilds the original collection from data/chunks.txt."):
             with st.spinner("Importing data/chunks.txt..."):
                 st.session_state.notice = kb.import_original_chunks()
             st.rerun()
 
-    # --- Settings and status ---
     st.divider()
-    with st.expander("⚙️ Retrieval settings"):
+    with st.expander("⚙️ Settings"):
         min_relevance = st.slider(
-            "Minimum relevance", 0.0, 1.0, backend.DEFAULT_MIN_RELEVANCE, 0.01,
-            help="How confident the re-ranker must be that a passage answers the question. "
-                 "Higher = stricter (more refusals). A high score means the passage looks "
-                 "relevant, not that the answer is guaranteed to be correct.")
-        top_k = st.slider("Passages given to the AI", 1, 8, backend.DEFAULT_TOP_K)
+            "Strictness", 0.0, 0.5, backend.DEFAULT_MIN_RELEVANCE, 0.01,
+            help="Higher means the assistant refuses more often instead of risking a weak match. "
+                 "A high score shows a passage looks relevant, not that the answer is guaranteed correct.")
+        top_k = st.slider("Passages used for each answer", 1, 8, backend.DEFAULT_TOP_K)
+        verbatim_rows = st.checkbox(
+            "Show treatment tables exactly as written", value=True,
+            help="When the best match is a pest or disease row of a table (with its doses), show the row "
+                 "word for word instead of letting the AI rewrite it. Recommended: the AI can drop or change doses.")
 
-    llm_ok, llm_message = get_llm_status()
-    if llm_ok:
-        st.caption(f"🟢 {llm_message}")
-    else:
-        st.error(llm_message)
-
-    if st.button("Clear conversation"):
+    if st.button("🗑️ Clear conversation"):
         st.session_state.messages = []
         st.rerun()
 
 
 # ---------------------------------------------------------------------------
-# Main area
+# Main area: header, chat
 # ---------------------------------------------------------------------------
 
 st.title("🌾 Farmers Assistant Chatbot")
-page = st.segmented_control("View", ["💬 Chat", "🧠 NLP Insights"], default="💬 Chat", required=True,
-                            label_visibility="collapsed")
+st.markdown("Ask a question in plain English. Answers come **only from the documents in the "
+            "knowledge base**, together with the page they were found on.")
+st.markdown(" ".join([
+    ":green-badge[● AI model ready]" if llm_ok else ":red-badge[● AI model not available]",
+    f":gray-badge[{len(documents)} document(s)]",
+]))
+if not llm_ok:
+    st.error(llm_message)
 
+typed_question = st.chat_input(
+    "Ask a question about your documents..." if documents else "Add a document to start chatting",
+    max_chars=500,
+    disabled=not documents,
+)
+question = st.session_state.pending_question or typed_question
+st.session_state.pending_question = None
 
-def render_chat() -> None:
-    st.markdown(
-        "Ask questions about farming and get answers taken **only from the documents "
-        "in the knowledge base**, with the source of each answer. The assistant starts "
-        "with rice cultivation, pest and disease documents, and you can upload more PDFs "
-        "from the sidebar."
-    )
-    st.caption("Answers are only as good as the uploaded documents. Always confirm pesticide "
-               "or fertiliser decisions with your local agricultural officer.")
+if not st.session_state.messages and not question:
+    if documents:
+        st.markdown("##### Try asking")
+        for example in EXAMPLE_QUESTIONS:
+            st.button(example, key=f"example_{example}", on_click=ask_example, args=(example,))
+    else:
+        st.info("👋 Welcome! Open **Add PDF documents** in the sidebar, add a farming guide, "
+                "and then ask your questions here.")
+    st.caption("Always confirm pesticide and fertiliser decisions with your local agricultural officer.")
 
-    for message in st.session_state.messages:
-        with st.chat_message(message["role"]):
-            if message["role"] == "user":
-                st.text(message["content"])
-            else:
-                show_assistant_message(message)
+for message in st.session_state.messages:
+    avatar = "🧑‍🌾" if message["role"] == "user" else "🌾"
+    with st.chat_message(message["role"], avatar=avatar):
+        if message["role"] == "user":
+            st.text(message["content"])
+        else:
+            render_assistant(message)
 
-    question = st.chat_input(
-        "Ask a question about your documents..." if documents else "Upload a document to start chatting",
-        max_chars=500,
-        disabled=not documents,
-    )
-    if not question:
-        return
-
+if question:
     previous = next((m["content"] for m in reversed(st.session_state.messages)
                      if m["role"] == "user"), None)
     st.session_state.messages.append({"role": "user", "content": question})
-    with st.chat_message("user"):
+    with st.chat_message("user", avatar="🧑‍🌾"):
         st.text(question)
 
-    with st.chat_message("assistant"):
-        with st.spinner("Searching documents and preparing an answer..."):
+    with st.chat_message("assistant", avatar="🌾"):
+        with st.status("Searching your documents...", expanded=False) as status:
             result = kb.answer(question, min_relevance=min_relevance, top_k=top_k,
-                               previous_question=previous)
+                               previous_question=previous, verbatim_rows=verbatim_rows,
+                               on_progress=lambda text: status.update(label=text))
+            if result.status == "answered" and result.mode == "verbatim":
+                status.update(label="Found the matching table row", state="complete")
+            elif result.status == "answered":
+                status.update(label=f"Answer ready · based on {len(result.sources)} passage(s)",
+                              state="complete")
+            elif result.status == "llm_error":
+                status.update(label="The AI model could not answer", state="error")
+            else:
+                status.update(label="No matching information found", state="complete")
         message = {
             "role": "assistant",
             "answer": result.answer,
@@ -253,77 +298,7 @@ def render_chat() -> None:
             "sources": result.sources,
             "query_info": result.query_info,
             "model": result.model,
+            "mode": result.mode,
         }
-        show_assistant_message(message)
+        render_assistant(message)
     st.session_state.messages.append(message)
-
-
-def render_insights() -> None:
-    st.markdown("This page shows the **Natural Language Processing (NLP)** steps the "
-                "chatbot uses behind the scenes.")
-
-    # --- Document statistics ---
-    st.subheader("📊 Document statistics")
-    if not documents:
-        st.info("No documents in the knowledge base.")
-    rows = []
-    for doc in documents:
-        stats = doc.get("stats", {})
-        rows.append({
-            "Document": "Original rice collection" if doc["source_type"] == "original" else doc["display_name"],
-            "Pages": doc["pages"] or "-",
-            "Chunks": doc["chunk_count"],
-            "Words": stats.get("words", "-"),
-            "Unique words": stats.get("unique_words", "-"),
-            "Sentences (approx.)": stats.get("sentences", "-"),
-            "Avg. sentence length": stats.get("avg_sentence_length", "-"),
-            "Top keywords (TF-IDF)": ", ".join(kb.document_keywords(doc["doc_id"], 8)),
-        })
-    if rows:
-        st.dataframe(rows, hide_index=True)
-
-    # --- Live pipeline demo ---
-    st.subheader("🔬 Try the NLP pipeline")
-    sample = st.text_input("Type a question to see how it is processed",
-                           value="How to control BPH in rice varieties?")
-    if not sample.strip():
-        return
-
-    raw_tokens = nlp.TOKEN_PATTERN.findall(sample.lower())
-    no_stop = [t for t in raw_tokens if t not in nlp.STOPWORDS]
-    expanded, expansions = nlp.expand_abbreviations(sample)
-
-    col1, col2 = st.columns(2)
-    with col1:
-        st.markdown("**1. Tokenisation** (split into words)")
-        st.code(" | ".join(raw_tokens) or "-")
-        st.markdown("**2. Stopword removal** (drop common words)")
-        st.code(" | ".join(no_stop) or "-")
-        st.markdown("**3. Stemming** (reduce plural forms)")
-        st.code(" | ".join(nlp.stem(t) for t in no_stop) or "-")
-    with col2:
-        st.markdown("**4. Abbreviation expansion** (query expansion)")
-        st.code(expanded + ("\n\n" + "\n".join(expansions) if expansions else "\n\n(no abbreviations found)"))
-        st.markdown("**5. Final search keywords** (used by BM25)")
-        st.code(" | ".join(nlp.tokenize(expanded)) or "-")
-
-    if documents and st.button("6. Run the search and show the ranking"):
-        with st.spinner("Searching..."):
-            hits, _ = kb.search(sample, top_k=5)
-        st.caption("Semantic = embedding similarity (meaning). Keyword = BM25 score (exact words). "
-                   "Relevance = cross-encoder re-ranker. The final order combines all three "
-                   "rankings (Reciprocal Rank Fusion).")
-        st.dataframe([{
-            "Rank": i + 1,
-            "Source": kb._citation(h["chunk"]).replace("Source: ", ""),
-            "Semantic": round(h["semantic"], 3),
-            "Keyword (BM25)": round(h["keyword"], 2),
-            "Relevance": f"{h['score']:.0%}",
-            "Text": h["chunk"]["text"][:120].replace("\n", " ") + "...",
-        } for i, h in enumerate(hits)], hide_index=True)
-
-
-if page == "🧠 NLP Insights":
-    render_insights()
-else:
-    render_chat()

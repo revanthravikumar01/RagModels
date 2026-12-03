@@ -8,8 +8,17 @@ address = "localhost"
 # terminal clean. After editing code, stop (Ctrl+C) and restart the app.
 fileWatcherType = "none"
 
+[client]
+# Hide the developer menu and Deploy button for a cleaner look
+toolbarMode = "minimal"
+
 [browser]
 gatherUsageStats = false
 
 [theme]
+base = "light"
 primaryColor = "#2e7d32"
+backgroundColor = "#fbfcfa"
+secondaryBackgroundColor = "#eef4ea"
+textColor = "#1f2a1f"
+font = "sans serif"

@@ -4,4 +4,7 @@ sentence-transformers==6.1.0
 torch==2.14.1
 numpy==2.5.4
 pypdf==6.20.1
+pdfplumber==0.11.10
+# Streamlit 1.65 needs Pillow below 13 (newer pdfplumber releases want Pillow 13+)
+pillow>=9.1,<13
 ollama==0.6.3

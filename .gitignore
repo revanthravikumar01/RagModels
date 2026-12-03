@@ -17,3 +17,6 @@ data/uploads/
 
 # Streamlit secrets (not used now, but never commit them)
 .streamlit/secrets.toml
+
+# Source documents are not redistributed (see "Documents not included" in the README)
+data/*.pdf

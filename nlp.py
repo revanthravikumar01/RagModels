@@ -11,9 +11,8 @@ models themselves) lives here, so it is easy to read and explain:
   5. Query expansion      - expand farming abbreviations ("BPH" -> "brown planthopper")
   6. Follow-up handling   - resolve "it"/"this" using the previous question
   7. BM25 keyword search  - classic information-retrieval ranking
-  8. TF-IDF keywords      - find the most important words of a document
-  9. Text statistics      - word / sentence counts for the insights page
- 10. Highlighting         - mark question words inside the source text
+  8. Crop detection       - which crop is a question / a page about?
+  9. Highlighting         - mark question words inside the source text
 """
 
 import html
@@ -181,7 +180,8 @@ def build_search_query(question: str, previous_question: str | None = None) -> d
     if expansions:
         notes.append("Expanded abbreviations: " + ", ".join(expansions))
 
-    return {"query": query, "keywords": tokenize(query), "notes": notes}
+    return {"query": query, "keywords": tokenize(query), "notes": notes,
+            "crops": sorted(detect_crops(query))}
 
 
 # ---------------------------------------------------------------------------
@@ -226,41 +226,95 @@ class BM25Index:
 
 
 # ---------------------------------------------------------------------------
-# 8. TF-IDF keywords for a document
+# 8. Crop detection
 # ---------------------------------------------------------------------------
 
-# Words that are frequent in agricultural reports but say nothing about the
-# topic (job titles in author lists, units).
-KEYWORD_EXCLUDE = {"prof", "professor", "assoc", "associate", "asst", "assistant",
-                   "head", "dept", "scientist", "kg", "ha", "ml", "day"}
+# A farming guide often covers many crops in one PDF. Knowing which crop a
+# question and a page are about stops "rice seed treatment" from returning
+# the seed treatment of pulses.
+CROP_WORDS = {
+    "rice": ["rice", "paddy"],
+    "wheat": ["wheat"],
+    "maize": ["maize", "corn"],
+    "sorghum": ["sorghum", "cholam"],
+    "pearl millet": ["pearl millet", "cumbu", "bajra"],
+    "finger millet": ["finger millet", "ragi"],
+    "small millets": ["small millet", "samai", "varagu", "thinai", "kudiraivali"],
+    "redgram": ["redgram", "red gram", "pigeonpea", "pigeon pea"],
+    "bengalgram": ["bengalgram", "bengal gram", "chickpea"],
+    "greengram": ["greengram", "green gram", "mungbean"],
+    "blackgram": ["blackgram", "black gram"],
+    "cowpea": ["cowpea"],
+    "horsegram": ["horsegram", "horse gram"],
+    "soybean": ["soybean", "soyabean"],
+    "groundnut": ["groundnut", "peanut"],
+    "sesame": ["sesame", "gingelly"],
+    "sunflower": ["sunflower"],
+    "castor": ["castor"],
+    "safflower": ["safflower"],
+    "cotton": ["cotton"],
+    "sugarcane": ["sugarcane"],
+    "banana": ["banana"],
+    "tapioca": ["tapioca", "cassava"],
+    "turmeric": ["turmeric"],
+    "chilli": ["chilli", "chillies"],
+    "onion": ["onion"],
+    "tomato": ["tomato"],
+    "brinjal": ["brinjal", "eggplant"],
+    "potato": ["potato"],
+    "coconut": ["coconut"],
+    "mango": ["mango"],
+}
+
+_CROP_PATTERNS = {
+    crop: re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words) + r")(?:s|es)?\b")
+    for crop, words in CROP_WORDS.items()
+}
 
 
-def top_keywords(doc_token_lists: list[list[str]], idf: dict[str, float], n: int = 10) -> list[str]:
-    """Most important words of one document: frequent in it (TF) and not
-    common everywhere in the knowledge base (IDF)."""
-    counts = Counter(t for tokens in doc_token_lists for t in tokens
-                     if len(t) >= 3 and not t[0].isdigit() and t not in KEYWORD_EXCLUDE)
-    scored = {word: count * idf.get(word, 0.0) for word, count in counts.items()}
-    return [word for word, _ in sorted(scored.items(), key=lambda x: -x[1])[:n]]
+# Phrases where a crop name is only part of a cropping system, not the crop
+# being discussed ("blackgram in rice fallows" is about blackgram).
+_NON_CROP_PHRASES = re.compile(r"\brice[\s-]*(?:fallows?|bean|based)\b")
+
+
+def count_crops(text: str) -> Counter:
+    """How often each known crop is mentioned in the text."""
+    lowered = _NON_CROP_PHRASES.sub(" ", text.lower())
+    counts = Counter()
+    for crop, pattern in _CROP_PATTERNS.items():
+        found = len(pattern.findall(lowered))
+        if found:
+            counts[crop] = found
+    return counts
+
+
+def detect_crops(text: str) -> set[str]:
+    """The crops a question talks about (empty set if none)."""
+    return set(count_crops(text))
+
+
+def label_crops(unit_counts: list[Counter], window: int = 4, min_count: int = 3) -> list[str | None]:
+    """Decide which crop each unit (a page, or a chunk) is about.
+
+    A unit's own mentions count double, and its neighbours within `window`
+    units count once: a page about a crop's pest table may not repeat the
+    crop's name, but the pages around it do. Units with too few mentions get
+    no label (None) and are never penalised.
+    """
+    labels = []
+    for i, own in enumerate(unit_counts):
+        total = Counter()
+        for neighbour in unit_counts[max(0, i - window): i + window + 1]:
+            total.update(neighbour)
+        for crop, count in own.items():
+            total[crop] += count
+        crop, count = total.most_common(1)[0] if total else (None, 0)
+        labels.append(crop if count >= min_count else None)
+    return labels
 
 
 # ---------------------------------------------------------------------------
-# 9. Text statistics
-# ---------------------------------------------------------------------------
-
-def text_statistics(text: str) -> dict:
-    words = re.findall(r"[A-Za-z]+", text)
-    sentences = [s for s in re.split(r"[.!?]+\s|\n{2,}", text) if len(s.split()) >= 3]
-    return {
-        "words": len(words),
-        "unique_words": len({w.lower() for w in words}),
-        "sentences": len(sentences),
-        "avg_sentence_length": round(len(words) / max(len(sentences), 1), 1),
-    }
-
-
-# ---------------------------------------------------------------------------
-# 10. Highlighting question words in source text
+# 9. Highlighting question words in source text
 # ---------------------------------------------------------------------------
 
 def highlight_html(text: str, keywords: list[str]) -> str:
